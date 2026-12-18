@@ -16,6 +16,7 @@ ids/documents/metadatas/distances 四层列表），上层代码零改动。
 """
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -28,6 +29,20 @@ from .embeddings import get_embedder
 
 _cache: Dict[str, "NumpyVectorStore"] = {}
 
+# 每个租户一把可重入锁：同一租户的并发上传/删除会同时改内存数组和磁盘文件，
+# 不加锁会丢切片、写入错位，甚至两个线程抢同一个临时文件。
+_locks: Dict[str, threading.RLock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(tenant: str) -> "threading.RLock":
+    t = tenants.normalize(tenant)
+    with _locks_guard:
+        lk = _locks.get(t)
+        if lk is None:
+            lk = _locks[t] = threading.RLock()
+        return lk
+
 
 def _store_dir(tenant: str) -> Path:
     return Path(settings.data_dir) / "vecstore" / tenants.normalize(tenant)
@@ -35,19 +50,21 @@ def _store_dir(tenant: str) -> Path:
 
 def drop_collection(tenant: str) -> bool:
     """按租户名删除整个向量目录。目录本就不存在时返回 False。"""
-    d = _store_dir(tenant)
-    existed = d.exists()
-    if existed:
-        for f in d.glob("*"):
+    t = tenants.normalize(tenant)
+    with _lock_for(t):
+        d = _store_dir(t)
+        existed = d.exists()
+        if existed:
+            for f in d.glob("*"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
             try:
-                f.unlink()
+                d.rmdir()
             except OSError:
                 pass
-        try:
-            d.rmdir()
-        except OSError:
-            pass
-    _cache.pop(tenants.normalize(tenant), None)
+        _cache.pop(t, None)
     return existed
 
 
@@ -57,11 +74,13 @@ class NumpyVectorStore:
         self.dir = _store_dir(self.tenant)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.embedder = get_embedder()
+        self._lock = _lock_for(self.tenant)
         self._ids: List[str] = []
         self._texts: List[str] = []
         self._metas: List[Dict] = []
         self._matrix: Optional[np.ndarray] = None  # (n, dim) 已 L2 归一化
-        self._load()
+        with self._lock:
+            self._load()
 
     # ---------- 持久化 ----------
     def _load(self) -> None:
@@ -115,14 +134,15 @@ class NumpyVectorStore:
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         embeddings = embeddings / norms
-        if self._matrix is None or self._matrix.size == 0:
-            self._matrix = embeddings
-        else:
-            self._matrix = np.vstack([self._matrix, embeddings])
-        self._ids.extend(ids)
-        self._texts.extend(texts)
-        self._metas.extend(metadatas)
-        self._save()
+        with self._lock:
+            if self._matrix is None or self._matrix.size == 0:
+                self._matrix = embeddings
+            else:
+                self._matrix = np.vstack([self._matrix, embeddings])
+            self._ids.extend(ids)
+            self._texts.extend(texts)
+            self._metas.extend(metadatas)
+            self._save()
         return ids
 
     def query(
@@ -139,41 +159,43 @@ class NumpyVectorStore:
         qn = np.linalg.norm(q)
         if qn > 0:
             q = q / qn
-        sims = (self._matrix @ q.T).ravel()  # (n,)
+        # 与写入共用同一把锁：避免查询过程中发生删除导致下标越界
+        with self._lock:
+            sims = (self._matrix @ q.T).ravel()  # (n,)
 
-        mask = None
-        if where and "doc_id" in where:
-            mask = np.array(
-                [m.get("doc_id") == where["doc_id"] for m in self._metas], dtype=bool
-            )
-            if not mask.any():
-                return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
-            sims = np.where(mask, sims, -np.inf)
+            if where and "doc_id" in where:
+                mask = np.array(
+                    [m.get("doc_id") == where["doc_id"] for m in self._metas], dtype=bool
+                )
+                if not mask.any():
+                    return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+                sims = np.where(mask, sims, -np.inf)
 
-        k = min(n_results, n)
-        top = np.argpartition(-sims, k - 1)[:k]
-        top = top[np.argsort(-sims[top])]
-        top = [int(i) for i in top if sims[i] > -np.inf]
+            k = min(n_results, n)
+            top = np.argpartition(-sims, k - 1)[:k]
+            top = top[np.argsort(-sims[top])]
+            top = [int(i) for i in top if sims[i] > -np.inf]
 
-        return {
-            "ids": [[self._ids[i] for i in top]],
-            "documents": [[self._texts[i] for i in top]],
-            "metadatas": [[self._metas[i] for i in top]],
-            "distances": [[float(1.0 - sims[i]) for i in top]],
-        }
+            return {
+                "ids": [[self._ids[i] for i in top]],
+                "documents": [[self._texts[i] for i in top]],
+                "metadatas": [[self._metas[i] for i in top]],
+                "distances": [[float(1.0 - sims[i]) for i in top]],
+            }
 
     def delete_by_doc(self, doc_id: str) -> None:
-        keep = [i for i, m in enumerate(self._metas) if m.get("doc_id") != doc_id]
-        if len(keep) == len(self._ids):
-            return
-        removed = len(self._ids) - len(keep)
-        self._ids = [self._ids[i] for i in keep]
-        self._texts = [self._texts[i] for i in keep]
-        self._metas = [self._metas[i] for i in keep]
-        self._matrix = self._matrix[keep] if removed and self._matrix is not None else self._matrix
-        if not self._ids:
-            self._matrix = np.zeros((0, self._matrix.shape[1] if self._matrix is not None else 1), dtype=np.float32)
-        self._save()
+        with self._lock:
+            keep = [i for i, m in enumerate(self._metas) if m.get("doc_id") != doc_id]
+            if len(keep) == len(self._ids):
+                return
+            removed = len(self._ids) - len(keep)
+            self._ids = [self._ids[i] for i in keep]
+            self._texts = [self._texts[i] for i in keep]
+            self._metas = [self._metas[i] for i in keep]
+            self._matrix = self._matrix[keep] if removed and self._matrix is not None else self._matrix
+            if not self._ids:
+                self._matrix = np.zeros((0, self._matrix.shape[1] if self._matrix is not None else 1), dtype=np.float32)
+            self._save()
 
     def count(self) -> int:
         return len(self._ids)
@@ -185,5 +207,8 @@ class NumpyVectorStore:
 def get_or_create(tenant: str) -> NumpyVectorStore:
     t = tenants.normalize(tenant)
     if t not in _cache:
-        _cache[t] = NumpyVectorStore(t)
+        # 双重检查：并发首次访问时只构造一次，避免两个实例各自持有一份过期矩阵
+        with _lock_for(t):
+            if t not in _cache:
+                _cache[t] = NumpyVectorStore(t)
     return _cache[t]

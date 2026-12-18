@@ -71,7 +71,14 @@ def _split_recursive(text: str, chunk_size: int, chunk_overlap: int, seps) -> Li
             candidate = current + (sep if current else "") + p
             if len(candidate) > chunk_size and current:
                 chunks.append(current)
-                current = p
+                # 回填上一切片尾部作为重叠，避免断点处上下文被切断
+                # （current 太短时不回填，否则等于把整个切片再复制一遍）
+                tail = (
+                    current[-chunk_overlap:]
+                    if chunk_overlap > 0 and len(current) > chunk_overlap
+                    else ""
+                )
+                current = (tail + sep + p) if tail else p
             else:
                 current = candidate
         if current:

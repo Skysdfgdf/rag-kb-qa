@@ -627,7 +627,9 @@ async function delTenant(t) {
 
 // ---------- 问答 ----------
 function renderAnswerText(text) {
-  return text.replace(/\[(\d+)\]/g, (m, n) =>
+  // 先转义再替换引用编号：回答来自模型，内容可能原样复述上传文档里的 HTML，
+  // 直接塞进 innerHTML 会变成存储型 XSS
+  return escapeHtml(text).replace(/\[(\d+)\]/g, (m, n) =>
     `<a class="cite" href="#src-${n}" onclick="jump(${n})">[${n}]</a>`);
 }
 
