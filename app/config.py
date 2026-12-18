@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     vector_top_k: int = 20
     use_rerank: bool = True
 
+    # ---------- LangGraph 编排（可选）----------
+    # 装了 langgraph 才启用；缺失或关闭时自动回退到手写链路。
+    use_langgraph: bool = True
+    # 检索结果不足以回答时，最多改写查询重试几轮（0 表示不重试）
+    graph_max_attempts: int = 2
+    # 用一次小模型调用判断召回是否相关并给出改写建议（mock 模式下自动改用启发式）
+    graph_grade_with_llm: bool = True
+
     # ---------- 大模型（OpenAI 兼容）----------
     llm_provider: str = "openai"               # openai | mock(离线演示,无需 Key)
     llm_api_key: str = ""

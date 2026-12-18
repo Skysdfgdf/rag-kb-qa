@@ -17,6 +17,7 @@
 ## ✨ 特性
 
 - **手写 RAG 链路**：解析 → 切分 → Embedding → 向量召回 → 重排 → 生成 → 引用解析，每一步都可见、可改。
+- **可选 LangGraph 编排**：装了 `langgraph` 后，问答改由状态图驱动（检索 → 相关性自检 → 改写重试 → 生成 → 引用校验），召回不足时会自动重试；没装则自动回退到上面的手写链路，行为完全一致。
 - **引用溯源**：答案中的 `[1][2]` 由大模型标注、系统校验映射回原文，避免“幻觉式引用”。
 - **混合检索 + RRF 重排**：向量语义召回 + BM25 词面召回，用 Reciprocal Rank Fusion 融合，提升专有名词/数字类问题的命中。
 - **多格式文档**：`txt / md / pdf / docx`，PDF 自动按页标注来源。
@@ -31,6 +32,7 @@
 | 向量库 | 纯 NumPy 余弦检索（默认，exe 打包安全）/ Chroma（可选） | 本地持久化，零运维 |
 | Embedding | FastEmbed (BAAI/bge-small-zh-v1.5) | 本地 onnx，无需 torch |
 | 重排 | rank_bm25 + RRF | 手写融合 |
+| 编排（可选） | LangGraph | 检索自检与改写重试，缺失自动回退 |
 | 大模型 | OpenAI 兼容 Chat API | 可接任意兼容服务 |
 
 ## 🚀 快速开始
@@ -134,6 +136,7 @@ rag-kb-qa/
 │   ├── chroma_backend.py# chromadb 后端（可选，仅源码运行）
 │   ├── ingest.py        # 文档解析 + 递归切分
 │   ├── retriever.py     # 向量召回 + BM25 RRF 重排
+│   ├── graph_pipeline.py# LangGraph 编排（可选，缺失回退手写链路）
 │   ├── generator.py     # Prompt 构建 + LLM 调用 + 引用解析
 │   ├── store.py         # 文档清单（JSON 注册表）
 │   ├── models.py        # 请求/响应模型
@@ -163,6 +166,7 @@ rag-kb-qa/
 - `CHUNK_SIZE` / `CHUNK_OVERLAP`：切分粒度与重叠。
 - `TOP_K`：喂给大模型的上下文块数；`VECTOR_TOP_K`：向量召回候选数。
 - `USE_RERANK`：是否启用 BM25 + RRF 重排。
+- `USE_LANGGRAPH` / `GRAPH_MAX_ATTEMPTS` / `GRAPH_GRADE_WITH_LLM`：是否用 LangGraph 编排、最多重写重试几轮、自检是否走大模型。
 - `LLM_TEMPERATURE` / `LLM_MAX_TOKENS`：生成控制。
 
 ## 👥 多设备与资料库隔离（多租户）

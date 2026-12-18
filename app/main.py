@@ -23,7 +23,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import generator, ingest, ratelimit, retriever, store, tenants
+from . import generator, graph_pipeline, ingest, ratelimit, retriever, store, tenants
 from .config import PROJECT_ROOT, settings
 from .models import (
     DeleteDocRequest,
@@ -310,6 +310,7 @@ def health():
         "multi_tenant": True,
         "default_tenant": settings.default_tenant,
         "tenant_count": len(tenants.list_tenants()),
+        "engine": "langgraph" if graph_pipeline.enabled() else "handwritten",
         "rate_limit": {
             "enabled": settings.rate_limit_enabled,
             "query_per_min": settings.rate_limit_query_per_min,
@@ -501,6 +502,16 @@ def _empty_answer(acc: Access) -> str:
     return _EMPTY_MAIN if acc.is_main else _EMPTY_GUEST
 
 
+def _retrieve_contexts(vs, question: str, top_k, doc_id) -> list:
+    """检索上下文：优先走 LangGraph（含相关性自检与改写重试），不可用则回退手写链路。"""
+    if graph_pipeline.enabled():
+        try:
+            return graph_pipeline.prepare(vs, question, doc_id, top_k)
+        except graph_pipeline.GraphUnavailable:
+            pass
+    return retriever.Retriever(vs).retrieve(question, top_k, doc_id)
+
+
 @app.post("/api/query", response_model=QueryResponse)
 async def query(req: QueryRequest, request: Request):
     acc = resolve(request, req.tenant, req.token)
@@ -511,6 +522,28 @@ async def query(req: QueryRequest, request: Request):
     vs, fallback = _read_store(acc)
     if vs is None:
         return QueryResponse(answer=_empty_answer(acc), citations=[], contexts=[], shared_fallback=False)
+
+    # LangGraph 编排：检索 → 相关性自检 → 必要时改写重试 → 生成 → 引用校验
+    if graph_pipeline.enabled():
+        try:
+            g_result = await run_in_threadpool(
+                graph_pipeline.run, vs, req.question, req.doc_id, req.top_k
+            )
+        except graph_pipeline.GraphUnavailable:
+            g_result = None
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"大模型调用失败：{type(e).__name__}: {e}") from e
+        if g_result is not None:
+            if not g_result["contexts"]:
+                return QueryResponse(
+                    answer=_empty_answer(acc), citations=[], contexts=[], shared_fallback=fallback
+                )
+            return QueryResponse(
+                answer=g_result["answer"],
+                citations=g_result["citations"],
+                contexts=g_result["contexts"],
+                shared_fallback=fallback,
+            )
 
     contexts = await run_in_threadpool(
         retriever.Retriever(vs).retrieve, req.question, req.top_k, req.doc_id
@@ -555,7 +588,7 @@ async def query_stream(req: QueryRequest, request: Request):
         return StreamingResponse(_empty(), media_type="text/event-stream")
 
     contexts = await run_in_threadpool(
-        retriever.Retriever(vs).retrieve, req.question, req.top_k, req.doc_id
+        _retrieve_contexts, vs, req.question, req.top_k, req.doc_id
     )
     if not contexts:
         async def _empty2():
