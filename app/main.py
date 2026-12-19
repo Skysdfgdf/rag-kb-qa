@@ -23,7 +23,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import generator, graph_pipeline, ingest, ratelimit, retriever, store, tenants
+from . import chain_pipeline, generator, ingest, ratelimit, retriever, store, tenants
 from .config import PROJECT_ROOT, settings
 from .models import (
     DeleteDocRequest,
@@ -310,7 +310,7 @@ def health():
         "multi_tenant": True,
         "default_tenant": settings.default_tenant,
         "tenant_count": len(tenants.list_tenants()),
-        "engine": "langgraph" if graph_pipeline.enabled() else "handwritten",
+        "engine": "langchain" if chain_pipeline.enabled() else "handwritten",
         "rate_limit": {
             "enabled": settings.rate_limit_enabled,
             "query_per_min": settings.rate_limit_query_per_min,
@@ -502,12 +502,23 @@ def _empty_answer(acc: Access) -> str:
     return _EMPTY_MAIN if acc.is_main else _EMPTY_GUEST
 
 
+def _resolve_question(req: QueryRequest) -> str:
+    """多轮追问：先把带指代的问题改写成可独立检索的问题，失败则用原问题。"""
+    if not req.history:
+        return req.question
+    history = [
+        {"role": "assistant" if h.role == "assistant" else "user", "content": h.content}
+        for h in req.history
+    ]
+    return generator.condense_question(req.question, history)
+
+
 def _retrieve_contexts(vs, question: str, top_k, doc_id) -> list:
-    """检索上下文：优先走 LangGraph（含相关性自检与改写重试），不可用则回退手写链路。"""
-    if graph_pipeline.enabled():
+    """检索上下文：优先走 LangChain（含相关性自检与改写重试），不可用则回退手写链路。"""
+    if chain_pipeline.enabled():
         try:
-            return graph_pipeline.prepare(vs, question, doc_id, top_k)
-        except graph_pipeline.GraphUnavailable:
+            return chain_pipeline.prepare(vs, question, doc_id, top_k)
+        except chain_pipeline.ChainUnavailable:
             pass
     return retriever.Retriever(vs).retrieve(question, top_k, doc_id)
 
@@ -523,13 +534,16 @@ async def query(req: QueryRequest, request: Request):
     if vs is None:
         return QueryResponse(answer=_empty_answer(acc), citations=[], contexts=[], shared_fallback=False)
 
-    # LangGraph 编排：检索 → 相关性自检 → 必要时改写重试 → 生成 → 引用校验
-    if graph_pipeline.enabled():
+    # 多轮追问先改写成独立问题，后续检索与生成都用它
+    question = await run_in_threadpool(_resolve_question, req)
+
+    # LangChain 编排：检索 → 相关性自检 → 必要时改写重试 → 生成 → 引用校验
+    if chain_pipeline.enabled():
         try:
             g_result = await run_in_threadpool(
-                graph_pipeline.run, vs, req.question, req.doc_id, req.top_k
+                chain_pipeline.run, vs, question, req.doc_id, req.top_k
             )
-        except graph_pipeline.GraphUnavailable:
+        except chain_pipeline.ChainUnavailable:
             g_result = None
         except Exception as e:  # noqa: BLE001
             raise HTTPException(500, f"大模型调用失败：{type(e).__name__}: {e}") from e
@@ -546,14 +560,14 @@ async def query(req: QueryRequest, request: Request):
             )
 
     contexts = await run_in_threadpool(
-        retriever.Retriever(vs).retrieve, req.question, req.top_k, req.doc_id
+        retriever.Retriever(vs).retrieve, question, req.top_k, req.doc_id
     )
     if not contexts:
         return QueryResponse(answer=_empty_answer(acc), citations=[], contexts=[], shared_fallback=fallback)
 
     g = get_generator()
     try:
-        result = g.generate(req.question, contexts)
+        result = g.generate(question, contexts)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"大模型调用失败：{type(e).__name__}: {e}") from e
     return QueryResponse(
@@ -572,6 +586,9 @@ async def query_stream(req: QueryRequest, request: Request):
         raise HTTPException(400, "问题不能为空")
     _guard_query(acc, request)
 
+    # 多轮追问先改写成独立问题（流式也走同一套，保证追问能检索到正确段落）
+    question = await run_in_threadpool(_resolve_question, req)
+
     vs, fallback = _read_store(acc)
     if vs is None:
         async def _empty():
@@ -588,7 +605,7 @@ async def query_stream(req: QueryRequest, request: Request):
         return StreamingResponse(_empty(), media_type="text/event-stream")
 
     contexts = await run_in_threadpool(
-        _retrieve_contexts, vs, req.question, req.top_k, req.doc_id
+        _retrieve_contexts, vs, question, req.top_k, req.doc_id
     )
     if not contexts:
         async def _empty2():
@@ -608,7 +625,7 @@ async def query_stream(req: QueryRequest, request: Request):
 
     def event_stream():
         try:
-            for ev in g.stream(req.question, contexts):
+            for ev in g.stream(question, contexts):
                 if ev.get("type") == "done":
                     ev["shared_fallback"] = fallback
                 yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"

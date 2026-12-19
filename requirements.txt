@@ -19,10 +19,11 @@ onnxruntime>=1.20.1,<1.21
 # ── 检索重排 ──
 rank_bm25>=0.2.2          # 可选：用于 BM25 + RRF 重排
 
-# ── 可选：LangGraph 编排 ──
+# ── 可选：LangChain 编排 ──
 # 装了才启用（检索 → 相关性自检 → 改写重试 → 生成 → 引用校验）；
-# 未安装时 app/graph_pipeline.py 会被跳过，自动回退到手写链路。
-# langgraph>=0.2
+# 未安装时 app/chain_pipeline.py 会被跳过，自动回退到手写链路。
+# langchain-core>=0.3
+# langchain-openai>=0.2
 
 # ── 文档解析 ──
 PyPDF2>=3.0

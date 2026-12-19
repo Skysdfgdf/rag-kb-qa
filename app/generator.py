@@ -65,6 +65,55 @@ def parse_citations(answer: str, contexts: List[Dict]) -> List[Dict]:
     return citations
 
 
+CONDENSE_PROMPT = """你是检索查询改写器。根据对话历史，把用户最新的一句话改写成不依赖上下文、可独立检索的问题。
+要求：
+1. 只输出改写后的问题本身，不要解释、不要加引号、不要回答问题。
+2. 补全省略的主语，把“它/这个/那个/上面提到的”等指替代换为历史里的具体对象。
+3. 如果最新问题本身已经完整独立，原样输出。
+4. 不要引入历史中不存在的信息，也不要把答案写进问题里。"""
+
+_condense_client = None
+
+
+def _get_condense_client():
+    global _condense_client
+    if _condense_client is None:
+        from openai import OpenAI
+
+        _condense_client = OpenAI(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            timeout=20.0,
+            max_retries=1,
+        )
+    return _condense_client
+
+
+def condense_question(question: str, history: List[Dict[str, str]]) -> str:
+    """把多轮追问改写成可独立检索的问题。
+
+    没有历史、mock 模式或调用失败时原样返回，多轮只是增强，不能反过来让
+    单轮问答变脆。
+    """
+    if not history or settings.llm_provider == "mock":
+        return question
+    messages = [{"role": "system", "content": CONDENSE_PROMPT}]
+    messages.extend(history[-settings.history_max_messages:])
+    messages.append({"role": "user", "content": f"最新问题：{question}"})
+    try:
+        resp = _get_condense_client().chat.completions.create(
+            model=settings.llm_model,
+            messages=messages,
+            temperature=0.0,
+            max_tokens=120,
+        )
+        text = (resp.choices[0].message.content or "").strip().strip('"“”')
+        text = text.splitlines()[0].strip() if text else ""
+        return text or question
+    except Exception:  # noqa: BLE001 改写失败就退回原问题
+        return question
+
+
 class Generator:
     def __init__(self):
         from openai import OpenAI

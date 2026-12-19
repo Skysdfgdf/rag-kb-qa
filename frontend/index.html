@@ -188,6 +188,7 @@
       <label>限定文档：
         <select id="docFilter"><option value="">全部</option></select>
       </label>
+      <button class="link-btn" onclick="newChat()" title="清空本轮对话上下文">新对话</button>
     </div>
 
     <div class="chat" id="chat">
@@ -272,6 +273,10 @@ const STATE = {
   sharedFallback: false, authRequired: false, mainTenant: "admin",
   docCount: 0,
 };
+
+// 多轮对话：只回传最近几条，服务端据此把追问改写成独立问题（单轮问答不受影响）
+const HISTORY = [];
+const HISTORY_LIMIT = 8;
 
 // ---------- 平台 sharecode 透传 ----------
 // 部署平台要求所有请求带 sharecode（网关控权）；sharecode 兜底取值：
@@ -396,12 +401,15 @@ function applyIdentity() {
 }
 
 function setIdentity(s) {
+  const changed = STATE.tenant !== s.tenant;
   STATE.tenant = s.tenant;
   STATE.role = s.role;
   STATE.isMain = !!s.is_main;
   STATE.canWrite = !!s.can_write;
   STATE.sharedFallback = !!s.shared_fallback;
   STATE.docCount = s.doc_count || 0;
+  // 换了资料库，旧对话不再适用，避免追问被改写到别的库的语境
+  if (changed) HISTORY.length = 0;
   applyIdentity();
 }
 
@@ -650,6 +658,20 @@ function addMessage() {
   return wrap;
 }
 
+// 追问会带上历史，服务端先把它改写成独立问题再检索
+function pushHistory(q, a) {
+  if (!a) return;
+  HISTORY.push({ role: "user", content: q }, { role: "assistant", content: a });
+  while (HISTORY.length > HISTORY_LIMIT) HISTORY.shift();
+}
+
+function newChat() {
+  HISTORY.length = 0;
+  document.getElementById("chat").innerHTML =
+    '<div class="empty" id="empty">上传文档后，在下方输入问题即可获得<strong>带出处</strong>的答案。</div>';
+  toast("已开启新对话");
+}
+
 async function ask() {
   const q = document.getElementById("question").value.trim();
   if (!q) { toast("请输入问题"); return; }
@@ -667,15 +689,18 @@ async function ask() {
   wrap.appendChild(ans);
 
   try {
+    const history = HISTORY.slice(-HISTORY_LIMIT);
     if (stream) {
-      await streamAsk(q, docId, ans, wrap);
+      const answer = await streamAsk(q, docId, ans, wrap, history);
+      pushHistory(q, answer);
     } else {
-      const r = await api("/query", { question: q, doc_id: docId, stream: false });
+      const r = await api("/query", { question: q, doc_id: docId, stream: false, history });
       if (!r.ok) { ans.innerHTML = await errorText(r); return; }
       const data = await r.json();
       ans.innerHTML = renderAnswerText(data.answer || "");
       if (data.shared_fallback) addFallbackNote(wrap);
       renderSources(wrap, data.citations || []);
+      pushHistory(q, data.answer || "");
     }
   } catch (e) {
     ans.innerHTML = "请求出错：" + e.message;
@@ -694,12 +719,12 @@ async function errorText(r) {
   return "⚠️ " + (detail || ("请求失败（HTTP " + r.status + "）"));
 }
 
-async function streamAsk(q, docId, ans, wrap) {
-  const resp = await api("/query/stream", { question: q, doc_id: docId, stream: true });
-  if (!resp.ok) { ans.innerHTML = await errorText(resp); return; }
+async function streamAsk(q, docId, ans, wrap, history) {
+  const resp = await api("/query/stream", { question: q, doc_id: docId, stream: true, history });
+  if (!resp.ok) { ans.innerHTML = await errorText(resp); return ""; }
   const reader = resp.body.getReader();
   const dec = new TextDecoder();
-  let buf = "", acc = "";
+  let buf = "", acc = "", failed = false;
   ans.innerHTML = "";
   while (true) {
     const { done, value } = await reader.read();
@@ -715,10 +740,11 @@ async function streamAsk(q, docId, ans, wrap) {
         if (ev.shared_fallback) addFallbackNote(wrap);
         renderSources(wrap, ev.citations || []);
       }
-      else if (ev.type === "error") { ans.textContent = "⚠️ " + ev.message; }
+      else if (ev.type === "error") { failed = true; ans.textContent = "⚠️ " + ev.message; }
     }
     document.getElementById("chat").scrollTop = document.getElementById("chat").scrollHeight;
   }
+  return failed ? "" : acc;
 }
 
 function addFallbackNote(wrap) {
